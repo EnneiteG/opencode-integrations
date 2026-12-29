@@ -8,7 +8,7 @@ import { createInterface } from "node:readline"
 import { installHost } from "./host-install.ts"
 import { createOfferRegistry, HELLO_TIMEOUT_MS, type IntegrationMarker, requestHost } from "./kit.ts"
 import { packageRoot, programsDir } from "./paths.ts"
-import { reserveWorker } from "./resources.ts"
+import type { reserveWorker } from "./resources.ts"
 
 export function panelBundle() {
   const read = (file: string) => readFileSync(join(packageRoot, "panel", file), "utf8")
@@ -58,7 +58,7 @@ export function launchHeadless(
   file: string | undefined,
   changed: () => void,
   factory: boolean,
-  replacing = false,
+  release: ReturnType<typeof reserveWorker>,
 ) {
   if (file !== undefined && (!isAbsolute(file) || !/\.blend$/i.test(file) || !statSync(file).isFile()))
     throw new Error("Give an existing absolute .blend file.")
@@ -100,12 +100,13 @@ export function launchHeadless(
     )
   }
   let child: ReturnType<typeof start>
-  let release: (() => void) | undefined
+  const { lease } = release
   try {
-    release = reserveWorker(replacing)
     child = start()
+    lease.exited = () => child.exitCode != null || child.signalCode != null
+    child.once("exit", release)
   } catch (error) {
-    release?.()
+    release()
     rmSync(root, { recursive: true, force: true })
     throw error
   }
@@ -131,7 +132,7 @@ export function launchHeadless(
   let preview: { id: string; finish: (data?: string, error?: string) => void } | undefined
   const closed = new Promise<void>((resolve) => {
     child.once("close", (code) => {
-      release?.()
+      release()
       preview?.finish(undefined, "Blender closed.")
       clearTimeout(timeout)
       if (phase !== "stopping" && !failure)
@@ -162,14 +163,20 @@ export function launchHeadless(
           state: next,
           requested,
           rendering: busy,
+          frame,
           previewID,
           image_base64,
           endpoint,
           error,
         } = JSON.parse(line.slice(prefix.length))
         if (typeof busy === "boolean") {
+          const previous = lease.frame
+          const transition = rendering !== busy
           rendering = busy
-          changed()
+          lease.rendering = busy
+          lease.frame = busy && Number.isInteger(frame) ? frame : undefined
+          lease.updated = Date.now()
+          if (transition || previous !== lease.frame) changed()
           return
         }
         if (previewID) {
@@ -181,7 +188,9 @@ export function launchHeadless(
         if (first?.protocol !== "ok" || result.outcome === "refused") throw new Error("Invalid offer")
         const update = JSON.stringify(state) !== JSON.stringify(next)
         state = next
+        lease.updated = Date.now()
         if (phase === "starting") {
+          lease.phase = "ready"
           phase = "ready"
           clearTimeout(timeout)
           resolveReady()
@@ -226,6 +235,8 @@ export function launchHeadless(
       return request
     },
     status: () => ({
+      slot: lease.id,
+      renderFrame: lease.frame,
       phase,
       pid: child.pid,
       profile: factory ? "factory" : "user",
@@ -251,6 +262,7 @@ export function launchHeadless(
     async stop(discard = false) {
       if (phase !== "closed") {
         phase = "stopping"
+        lease.phase = "stopping"
         clearTimeout(timeout)
         rejectReady(new Error("Blender startup cancelled."))
         if (!child.stdin.writableEnded) child.stdin.end(discard ? "D" : "")
@@ -262,6 +274,7 @@ export function launchHeadless(
     async abortEdit() {
       if (phase === "closed") return
       phase = "stopping"
+      lease.phase = "stopping"
       child.kill()
       await closed
     },
