@@ -101,10 +101,14 @@ export function launchHeadless(
   }
   let child: ReturnType<typeof start>
   const { lease } = release
+  let transferring = false
+  function releaseOnExit() {
+    if (!transferring) release()
+  }
   try {
     child = start()
     lease.exited = () => child.exitCode != null || child.signalCode != null
-    child.once("exit", release)
+    child.once("exit", releaseOnExit)
   } catch (error) {
     release()
     rmSync(root, { recursive: true, force: true })
@@ -132,7 +136,7 @@ export function launchHeadless(
   let preview: { id: string; finish: (data?: string, error?: string) => void } | undefined
   const closed = new Promise<void>((resolve) => {
     child.once("close", (code) => {
-      release()
+      releaseOnExit()
       preview?.finish(undefined, "Blender closed.")
       clearTimeout(timeout)
       if (phase !== "stopping" && !failure)
@@ -258,6 +262,20 @@ export function launchHeadless(
         }
         child.stdin.write("?")
       })
+    },
+    async stopForReplacement() {
+      if (phase !== "ready" || failure || rendering || preview || lease.exited?.())
+        throw new Error("Cannot replace a busy or unavailable Blender.")
+      // Fence both process callbacks and the daemon's exit reconciliation
+      // before closing stdin. Never expose a free slot between generations.
+      transferring = true
+      delete lease.exited
+      await this.stop(true)
+      lease.phase = "starting"
+      lease.updated = Date.now()
+      lease.rendering = false
+      delete lease.frame
+      return release
     },
     async stop(discard = false) {
       if (phase !== "closed") {

@@ -405,13 +405,15 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
     // before acquiring a slot. Always run the regular ticket/permission path.
     const desktop = new AbortController()
     const offered = new Error("Desktop offered during capacity wait.")
-    const off =
-      mode === "auto"
-        ? registry.onChange(() => {
-            if (workspace.awaitingCapacity(id) && registry.hosts().offers.some((o) => o.protocol === "ok"))
-              desktop.abort(offered)
-          })
-        : undefined
+    const watchDesktop = () => {
+      const check = () => {
+        if (registry.hosts().offers.some((o) => o.protocol === "ok")) desktop.abort(offered)
+      }
+      const off = registry.onChange(check)
+      // An offer can arrive during ownership, budget or recovery reads.
+      check()
+      return off
+    }
     try {
       const state = await workspace.control(
         id,
@@ -423,6 +425,8 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
         AbortSignal.any([context.signal, desktop.signal]),
         undefined,
         unchanged,
+        false,
+        mode === "auto" ? watchDesktop : undefined,
       )
       workspace.pin(id)
       return state
@@ -431,8 +435,6 @@ export async function setupBlender(ctx: Plugin.Context, deps: BlenderDeps = {}) 
       context.signal.throwIfAborted()
       unchanged()
       return route(context, "interactive")
-    } finally {
-      off?.()
     }
   }
   const object = { type: "object" as const }

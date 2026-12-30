@@ -93,17 +93,24 @@ export function acquireWorker(
   owner: string,
   signal: AbortSignal,
   timeout = ceiling("NEURALNOMADS_BLENDER_WAIT_MS", 60000),
+  onWait?: () => () => void,
 ) {
   return new Promise<ReturnType<typeof reserveWorker>>((resolve, reject) => {
     signal.throwIfAborted()
     reconcile()
     if (load.workers < workers) return resolve(reserveWorker(owner))
     if (pool.queue.size >= 64) throw new Error("Blender capacity queue full.")
+    const leave = onWait?.()
+    if (signal.aborted) {
+      leave?.()
+      signal.throwIfAborted()
+    }
     function finish(error?: unknown) {
       if (!pool.queue.delete(wake)) return
       clearTimeout(timer)
       clearInterval(check)
       signal.removeEventListener("abort", cancel)
+      leave?.()
       if (error !== undefined) reject(error)
       else resolve(allocate(owner))
     }

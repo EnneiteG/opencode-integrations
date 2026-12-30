@@ -10,7 +10,7 @@ import { startFakeHost } from "../../../packages/testing/src/index.ts"
 import { readPackage } from "../plugin/src/integration.ts"
 import { acquireWorker, renderSlot, reserveWorker, resources } from "../plugin/src/resources.ts"
 import { addTask } from "../plugin/src/tasks.ts"
-import { announcement, loadPlugin } from "./helpers/plugin.ts"
+import { announcement, loadPlugin, memoryStorage } from "./helpers/plugin.ts"
 
 const panelID = "neuralnomads.blender"
 it("renders multiple jobs and refreshes the panel on a session event", async () => {
@@ -187,38 +187,114 @@ it("shows project render progress across panel reloads without sharing paths, co
 })
 
 const blender = process.env.NEURALNOMADS_BLENDER_EXECUTABLE
-it("routes a queued auto request through a verified late desktop offer and reads its frame", async () => {
-  const p = await loadPlugin({ options: { blenderExecutable: process.execPath } })
-  const gui = await startFakeHost({
-    hostVersion: readPackage().version,
-    appVersion: "5.3.0",
-    scriptHandle: "desktop",
-    capabilities: {
-      methods: ["hello", "scene", "status"],
-      operations: [],
-      undo: "grouped_best_effort",
-      background: false,
-    },
-    methods: { status: () => ({ busy: false, render_frame: 42 }) },
-  })
-  const slots = Array.from({ length: resources().max_workers }, () => reserveWorker("ses_one"))
-  try {
-    await assert.rejects(p.tool("blender_hosts", { headless: "interactive" }, "ses_one"), /No Blender is offered/)
-    const auto = p.tool("blender_hosts", { headless: "auto" })
-    for (let i = 0; i < 100 && !resources().waiting; i++) await delay(10)
-    assert.equal(resources().waiting, 1)
-    await p.rpc("advertise", announcement(gui.endpoint, gui.scriptHandle))
-    assert.equal(JSON.parse(String((await auto).content)).mode, "interactive")
-    const result = (await p.rpc("panelAction", { panelID, sessionID: "ses_test", action: "status" })) as {
-      desktopFrame: number
+for (const timing of ["during budget load", "after queueing"]) {
+  it(`routes auto through a verified desktop offer ${timing} and reads its frame`, { timeout: 10000 }, async () => {
+    const storage = memoryStorage()
+    const p = await loadPlugin({ storage, options: { blenderExecutable: process.execPath } })
+    const gui = await startFakeHost({
+      hostVersion: readPackage().version,
+      appVersion: "5.3.0",
+      scriptHandle: "desktop",
+      capabilities: {
+        methods: ["hello", "scene", "status"],
+        operations: [],
+        undo: "grouped_best_effort",
+        background: false,
+      },
+      methods: { status: () => ({ busy: false, render_frame: 42 }) },
+    })
+    const slots = Array.from({ length: resources().max_workers }, () => reserveWorker("ses_one"))
+    try {
+      await assert.rejects(p.tool("blender_hosts", { headless: "interactive" }, "ses_one"), /No Blender is offered/)
+      const advertise = () => p.rpc("advertise", announcement(gui.endpoint, gui.scriptHandle))
+      const get = storage.get
+      storage.get = async (key) => {
+        if (timing === "during budget load" && key === "panel-budget/ses_test") await advertise()
+        return get(key)
+      }
+      const auto = p.tool("blender_hosts", { headless: "auto" })
+      if (timing === "after queueing") {
+        for (let i = 0; i < 100 && !resources().waiting; i++) await delay(10)
+        assert.equal(resources().waiting, 1)
+        await advertise()
+      }
+      assert.equal(JSON.parse(String((await auto).content)).mode, "interactive")
+      const result = (await p.rpc("panelAction", { panelID, sessionID: "ses_test", action: "status" })) as {
+        desktopFrame: number
+      }
+      assert.equal(result.desktopFrame, 42)
+      assert.equal(resources().waiting, 0)
+      assert.equal(resources().workers, slots.length)
+    } finally {
+      for (const free of slots) free()
+      await p.cleanup()
+      await gui.close()
     }
-    assert.equal(result.desktopFrame, 42)
-    assert.equal(resources().waiting, 0)
+  })
+}
+it("keeps the slot across streamed rollback and snapshot restore ahead of a queued session", {
+  skip: !blender,
+  timeout: 90000,
+}, async () => {
+  const directory = mkdtempSync(join(tmpdir(), "blender-handoff-"))
+  const p = await loadPlugin({ location: { directory }, options: { blenderExecutable: blender } })
+  const slots = Array.from({ length: resources().max_workers - 1 }, () => reserveWorker("other"))
+  const sessionID = "ses_test"
+  const stream = async () => {
+    const view = (await p.rpc("viewportState", { sessionID, live: true })) as { streamID: string }
+    assert.ok(view.streamID)
+    return view.streamID
+  }
+  const panel = async (action: string) =>
+    (await p.rpc("panelAction", { panelID, sessionID, action })) as {
+      worker: { slot: string; pid: number }
+      error?: string
+    }
+  let waiter: ReturnType<typeof acquireWorker> | undefined
+  try {
+    await p.tool("blender_hosts", { headless: "start_factory" })
+    const original = (await panel("status")).worker
+    const first = await stream()
+    waiter = acquireWorker("ses_one", new AbortController().signal, 100000)
+    assert.equal(resources().waiting, 1)
+    const edit = await p.tool("blender_execute_code", {
+      code: "import bpy\nbpy.data.objects['Cube'].location.x=9",
+      validate: { checks: [{ object: "Cube", path: "location[0]", value: 0 }] },
+    })
+    const rejected = JSON.parse(String(edit.content))
+    assert.equal(rejected.rollback?.scene.restored, true, JSON.stringify(rejected))
+    const restored = (await panel("status")).worker
+    assert.equal(restored.slot, original.slot)
+    assert.notEqual(restored.pid, original.pid)
+    assert.equal(resources().waiting, 1)
+    assert.deepEqual(await p.rpc("viewportInput", { sessionID, streamID: first, commands: [] }), {
+      status: "unavailable",
+    })
+    const read = await p.tool("blender_execute_code", {
+      read_only: true,
+      code: "import bpy\nresult=bpy.data.objects['Cube'].location.x",
+    })
+    assert.equal(JSON.parse(String(read.content)).result, 0)
+    await stream()
+    const snapshot = await panel("restore")
+    assert.equal(snapshot.error, undefined)
+    assert.equal(snapshot.worker.slot, original.slot)
+    assert.notEqual(snapshot.worker.pid, restored.pid)
+    assert.equal(resources().waiting, 1)
+    await p.cleanup()
+    const free = await waiter
+    free()
+    waiter = undefined
     assert.equal(resources().workers, slots.length)
   } finally {
+    if (waiter)
+      void waiter.then(
+        (free) => free(),
+        () => {},
+      )
     for (const free of slots) free()
     await p.cleanup()
-    await gui.close()
+    rmSync(directory, { recursive: true, force: true })
   }
 })
 it("resumes a single auto launch and observes an in-process render with no viewport and zero render slots", {

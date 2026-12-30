@@ -199,7 +199,22 @@ export function createWorkspace(
   let emit = (_sessionID: string) => {}
   let disposed = false
   const shutdown = new AbortController()
-  const waiting = new Set<string>()
+  const waiting = new Map<string, number>()
+  function enterQueue(id: string, subscribe?: () => () => void) {
+    const off = subscribe?.()
+    const count = waiting.get(id) ?? 0
+    waiting.set(id, count + 1)
+    if (!count) emit(id)
+    return () => {
+      off?.()
+      const remaining = (waiting.get(id) ?? 1) - 1
+      if (remaining) waiting.set(id, remaining)
+      else {
+        waiting.delete(id)
+        emit(id)
+      }
+    }
+  }
   // The host panel only consumes events for its own conversation. Invalidate
   // recent readers too, so a mission child can render while its parent watches.
   const panels = new Map<string, number>()
@@ -344,17 +359,17 @@ export function createWorkspace(
     old?: Instance,
     signal?: AbortSignal,
     expected?: () => void,
+    admission?: { replacement?: NonNullable<Instance["sleeping"]>; onWait?: () => () => void },
   ) {
     if (disposed || pools.get(id)?.get(name) !== old) throw new Error("Blender target changed before launch.")
     const executablePath = blenderBinary(executable)
     const cancel = signal ? AbortSignal.any([signal, shutdown.signal]) : shutdown.signal
-    const request = acquireWorker(id, cancel)
-    waiting.add(id)
-    emit(id)
-    const release = await request.finally(() => {
-      waiting.delete(id)
-      emit(id)
-    })
+    const replacement = admission?.replacement
+    const release =
+      old && replacement
+        ? await old.worker.stopForReplacement()
+        : await acquireWorker(id, cancel, undefined, () => enterQueue(id, admission?.onWait))
+    if (old && replacement) old.sleeping = replacement
     let worker: ReturnType<typeof launchHeadless>
     try {
       const owner = await defaults.bindings.snapshot(id, cancel)
@@ -468,12 +483,13 @@ export function createWorkspace(
     await copyFile(point.file, path, constants.COPYFILE_EXCL)
     let next: Instance
     try {
-      // A restore already replaces this exact private worker. At the limit
-      // (including max_workers=1), it cannot wait for its own slot. Only
-      // reverse the usual order after a checkpoint and a positive idle probe.
+      // A restore replaces this exact private worker. Keep its slot at the
+      // limit and wait for the old process to close before starting the new one.
       const { workers, max_workers } = resources()
-      if (workers >= max_workers && item.worker.status().phase === "ready") {
+      const replace = workers >= max_workers && item.worker.status().phase === "ready"
+      if (replace) {
         if (!(await defaults.bindings.snapshot(id, signal))) throw new Error("Cannot verify conversation ownership.")
+        if (item.streaming || pendingStops.has(item)) await stopStream(item)
         await item.worker.refresh()
         signal?.throwIfAborted()
         const state = item.worker.status()
@@ -482,19 +498,23 @@ export function createWorkspace(
           pools.get(id)?.get(item.name) !== item ||
           state.phase !== "ready" ||
           state.rendering ||
-          state.playing ||
-          state.extensionsRunning ||
           item.rendering ||
           item.drawing ||
-          item.remoteJob ||
-          item.streaming ||
-          renders.get(id)?.some((t) => t.origin?.instanceID === item.generation && isRendering(t))
+          renders.get(id)?.some((t) => t.persistent && t.origin?.instanceID === item.generation && isRendering(t))
         )
           throw new Error("Cannot replace a busy Blender at capacity. Recovery snapshot retained.")
-        item.sleeping = fallback
-        await item.worker.stop(true)
       }
-      next = await launch(id, item.name, path, item.worker.status().profile === "factory", false, item, signal)
+      next = await launch(
+        id,
+        item.name,
+        path,
+        item.worker.status().profile === "factory",
+        false,
+        item,
+        signal,
+        undefined,
+        { replacement: replace ? fallback : undefined },
+      )
     } catch (error) {
       rmSync(path, { force: true })
       throw error
@@ -654,6 +674,18 @@ export function createWorkspace(
     watchers.set(task.id, timer)
   }
 
+  async function stopStream(item: Instance, defer = false) {
+    if (defer) pendingStops.add(item)
+    else {
+      await item.worker.viewport({ stream: false })
+      pendingStops.delete(item)
+    }
+    item.streaming = false
+    item.remoteJob = undefined
+    item.streamID = undefined
+    item.remoteFrame = undefined
+  }
+
   async function control(
     id: string,
     action: string,
@@ -665,6 +697,7 @@ export function createWorkspace(
     close?: "save_close" | "discard_close",
     expected?: () => void,
     panel = false,
+    onWait?: () => () => void,
   ) {
     const status = (key: string) => readStatus(key, panel)
     const current = () => (panel ? viewed(id) : instances.get(id))
@@ -852,6 +885,7 @@ export function createWorkspace(
           "start_factory",
           "interactive",
           "transfer",
+          "restore",
           "preview",
           "viewport",
           "preview_render",
@@ -859,12 +893,7 @@ export function createWorkspace(
           "stream",
         ].includes(action)
       ) {
-        if (choosing && existing === instances.get(id) && active.has(id)) pendingStops.add(existing)
-        else await existing.worker.viewport({ stream: false })
-        existing.streaming = false
-        existing.remoteJob = undefined
-        existing.streamID = undefined
-        existing.remoteFrame = undefined
+        await stopStream(existing, choosing && existing === instances.get(id) && active.has(id))
       }
       if (action === "stream_off") return { status: "unavailable" }
       if (action === "stream") {
@@ -959,6 +988,7 @@ export function createWorkspace(
           undefined,
           signal,
           expected,
+          { onWait },
         )
         if (point) {
           launched.recovered = point.file
@@ -1200,7 +1230,6 @@ export function createWorkspace(
     },
     record,
     hasWorker: (id: string) => instances.has(id),
-    awaitingCapacity: (id: string) => waiting.has(id),
     origin,
     async panel(id: string, action: string, input?: unknown, taskID?: string, close?: "save_close" | "discard_close") {
       const result = await control(id, action, undefined, false, taskID, input, undefined, close, undefined, true)
